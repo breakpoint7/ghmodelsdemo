@@ -1,0 +1,17 @@
+{
+  "name": "copilot-spark",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A GitHub Copilot-powered app builder — describe an app and watch Copilot build it",
+  "scripts": {
+    "install:all": "cd server && npm install && cd ../client && npm install",
+    "dev": "concurrently -n server,client -c blue,green \"cd server && npm run dev\" \"cd client && npm run dev\"",
+    "dev:server": "cd server && npm run dev",
+    "dev:client": "cd client && npm run dev",
+    "docker:build-base": "docker build -t copilot-spark-base ./templates/vite-react",
+    "setup": "npm install && npm run install:all && npm run docker:build-base"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}
