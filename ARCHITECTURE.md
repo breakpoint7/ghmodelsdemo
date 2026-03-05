@@ -1,6 +1,6 @@
 # Copilot Spark — Architecture Reference
 
-> **Last updated:** March 2026 · A GitHub Copilot–powered app builder that generates complete React + Vite applications inside Docker containers from natural language descriptions.
+> **Last updated:** March 2026 · A GitHub Models API–powered app builder that generates complete React + Vite applications inside Docker containers from natural language descriptions.
 
 ---
 
@@ -24,9 +24,9 @@
 
 ```
 ┌─────────────┐   describe app   ┌──────────────┐  generate code  ┌───────────────────┐
-│   Browser    │ ──────────────▶  │  Express API  │ ─────────────▶ │ GitHub Copilot API │
-│  React/Vite  │   (SSE stream)  │  (port 3001)  │  (or fallback) │ (premium) / Models │
-│  port 5174   │                  └──────┬───────┘                 └───────────────────┘
+│   Browser    │ ──────────────▶  │  Express API  │ ─────────────▶ │ GitHub Models API │
+│  React/Vite  │   (SSE stream)  │  (port 3001)  │                │ (OpenAI-compat)   │
+│  port 5174   │                  └──────┬───────┘                └───────────────────┘
 └──────┬───────┘                         │
        │ iframe preview                  │ write files + manage container
        │                                 ▼
@@ -38,8 +38,8 @@
 
 **Core loop:**
 1. User describes an app in natural language
-2. Server sends the description + existing file context to the GitHub Copilot API
-3. Copilot returns structured JSON with complete file contents
+2. Server sends the description + existing file context to the GitHub Models API
+3. The model returns structured JSON with complete file contents
 4. Server writes files to disk and starts/updates a Docker container running Vite
 5. Browser shows a live preview via iframe
 6. User iterates via continued chat — auto-fix handles build errors
@@ -65,25 +65,24 @@ copilot-spark/
 │       ├── App.jsx                 # AuthGate → AppContent (sidebar + chat + preview)
 │       ├── App.css                 # Dark theme, GitHub-inspired tokens
 │       ├── components/
-│       │   ├── AuthGate.jsx        # OAuth device-flow gate / fallback pass-through
+│       │   ├── AuthGate.jsx        # Token-check gate / setup instructions
 │       │   ├── ChatPanel.jsx       # Messages + input + suggestion chips
 │       │   ├── MessageBubble.jsx   # User/assistant/error message rendering
 │       │   ├── PreviewPanel.jsx    # Iframe preview + toolbar (refresh, open in tab)
 │       │   └── Sidebar.jsx         # Project list with status indicators
 │       └── services/
 │           ├── api.js              # REST + SSE: projects CRUD, chat streaming
-│           └── auth.js             # OAuth helpers: login, status polling, logout
+│           └── auth.js             # Auth status check
 │
 ├── server/                         # Express API (port 3001)
 │   ├── package.json                # express, cors, dockerode, dotenv, uuid
 │   ├── config.js                   # Loads .env → config object
 │   ├── index.js                    # Boot: restore projects → clean Docker → listen
 │   ├── routes/
-│   │   ├── auth.js                 # /api/auth/* — device flow, status, logout
+│   │   ├── auth.js                 # /api/auth/* — token status check
 │   │   ├── chat.js                 # /api/chat/:id — SSE-streamed generation + auto-fix
 │   │   └── projects.js             # /api/projects/* — CRUD, start/stop, logs, files
 │   └── services/
-│       ├── copilot-auth.js         # OAuth device flow → Copilot JWT exchange + refresh
 │       ├── copilot.js              # LLM: system prompt, streaming, JSON parsing, fix loop
 │       ├── docker.js               # Container lifecycle, port management, error detection
 │       └── project.js              # Filesystem CRUD, conversation persistence (.spark.json)
@@ -109,54 +108,45 @@ copilot-spark/
 
 ## Authentication
 
-Two modes with automatic fallback:
+The app uses the **GitHub Models API** with a Personal Access Token (PAT) for authentication. This is a fully supported, public GitHub service.
 
-### Mode 1: GitHub Copilot OAuth (Premium) ⭐
+### Setup
 
-Uses the same device flow as VS Code to get a Copilot-scoped JWT.
+1. Create a [GitHub Personal Access Token](https://github.com/settings/tokens)
+2. Add it to `.env` as `GITHUB_TOKEN=ghp_...`
+3. The server checks for this token on startup
+
+### Auth Status Flow
 
 ```
-Client                    Server                     GitHub
-  │ POST /api/auth/login    │                           │
-  │ ──────────────────────▶ │ POST /login/device/code   │
-  │                         │ ─────────────────────────▶│
-  │ { userCode, uri }       │ { device_code, user_code }│
-  │ ◀────────────────────── │ ◀─────────────────────────│
-  │                         │                           │
-  │ User enters code at github.com/login/device         │
-  │                         │                           │
-  │                         │ Poll /login/oauth/access_token (every 5s)
-  │                         │ ─────────────────────────▶│
-  │                         │ { access_token }          │
-  │                         │ ◀─────────────────────────│
-  │                         │                           │
-  │                         │ GET /copilot_internal/v2/token
-  │                         │ ─────────────────────────▶│
-  │                         │ { token, expires_at }     │
-  │                         │ ◀─────────────────────────│
-  │                         │                           │
-  │ Poll GET /api/auth/status                           │
-  │ { status: 'signed-in', user: { login, avatar } }   │
+Client                    Server
+  │ GET /api/auth/status    │
+  │ ──────────────────────▶ │  Checks if GITHUB_TOKEN is set
+  │                         │
+  │ { status, message }     │
+  │ ◀────────────────────── │
 ```
 
-- **Client ID:** `Iv1.b507a08c87ecfe98` (Copilot's well-known OAuth app)
-- **Copilot JWT** is short-lived; auto-refreshed when within 5 minutes of expiry
-- **API calls** go to `https://api.githubcopilot.com/chat/completions` with headers:
-  - `Editor-Version: vscode/1.96.0`
-  - `Editor-Plugin-Version: copilot-chat/0.24.0`
-  - `Copilot-Integration-Id: vscode-chat`
-  - `Openai-Intent: conversation-panel`
+**Status values:** `authenticated` (token set) or `no-token` (needs setup)
 
-### Mode 2: GitHub Models / Manual Token (Fallback)
+### Using alternative backends
 
-- If `GITHUB_TOKEN` is set in `.env` but no OAuth login occurred
-- Auth status returns `"fallback"` → app loads with a yellow "⚡ Upgrade to Copilot" badge
-- API calls go to the configured `COPILOT_API_ENDPOINT` with Bearer token auth
-- Works with any OpenAI-compatible endpoint (Azure OpenAI, Ollama, OpenAI direct)
+The endpoint is OpenAI-compatible, so you can swap in any provider:
 
-### Mode 3: No Token
+```bash
+# OpenAI direct
+COPILOT_API_ENDPOINT=https://api.openai.com/v1/chat/completions
+GITHUB_TOKEN=sk-...
 
-- Shows a full-screen sign-in page requiring GitHub OAuth
+# Azure OpenAI
+COPILOT_API_ENDPOINT=https://YOUR.openai.azure.com/openai/deployments/YOUR-DEPLOY/chat/completions?api-version=2024-02-01
+GITHUB_TOKEN=your-azure-key
+
+# Ollama (local)
+COPILOT_API_ENDPOINT=http://localhost:11434/v1/chat/completions
+COPILOT_MODEL=llama3
+GITHUB_TOKEN=unused
+```
 
 ---
 
@@ -171,7 +161,7 @@ Client                    Server                     GitHub
 2. Server records message in conversation + reads current files from disk
 
 3. Server calls copilotService.generateStream()
-   ├─ _getApiConfig()  →  Copilot premium or Models fallback
+   ├─ _getApiConfig()  →  GitHub Models API config
    ├─ _buildMessages()  →  [system prompt, file snapshot, trimmed conversation]
    └─ fetch(endpoint, { stream: true })
 
@@ -309,13 +299,13 @@ Code Written → Vite Starts → Error Detected?
 
 ## Token & Context Management
 
-### Budget by API Mode
+### Budget
 
-| | Copilot (Premium) | GitHub Models (Fallback) |
-|---|---|---|
-| Max file context | 40,000 chars | 8,000 chars |
-| Max total input | 100,000 chars | 28,000 chars |
-| Max output tokens | 16,384 | 8,192 |
+| | GitHub Models API |
+|---|---|
+| Max file context | 8,000 chars |
+| Max total input | 28,000 chars |
+| Max output tokens | 8,192 |
 
 ### Message Assembly Order
 
@@ -343,11 +333,9 @@ Code Written → Vite Starts → Error Detected?
 
 | Method | Endpoint | Body | Response |
 |--------|----------|------|----------|
-| `GET` | `/api/auth/status` | — | `{ status, user?, error?, fallback? }` |
-| `POST` | `/api/auth/login` | — | `{ userCode, verificationUri, expiresIn }` |
-| `POST` | `/api/auth/logout` | — | `{ ok: true }` |
+| `GET` | `/api/auth/status` | — | `{ status, message }` |
 
-**Status values:** `signed-out`, `pending`, `signed-in`, `fallback`, `error`
+**Status values:** `authenticated`, `no-token`
 
 ### Projects (`/api/projects`)
 
@@ -393,8 +381,8 @@ Code Written → Vite Starts → Error Detected?
 
 ```
 <App>
-  └── <AuthGate>                    # Checks auth, shows login or renders app
-       ├── auth-bar (fixed top-right: badge + user + logout)
+  └── <AuthGate>                    # Checks token config, shows setup or renders app
+       ├── auth-bar (fixed top-right: badge)
        └── <AppContent>
             ├── <Sidebar>           # Project list + new/delete
             └── main-content
@@ -436,7 +424,7 @@ All settings via `.env` (see `.env.example`):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `GITHUB_TOKEN` | — | GitHub PAT for Models fallback / OpenAI key |
+| `GITHUB_TOKEN` | — | GitHub PAT for Models API (or OpenAI key for alternative backends) |
 | `COPILOT_API_ENDPOINT` | `https://models.inference.ai.azure.com/chat/completions` | Any OpenAI-compatible endpoint |
 | `COPILOT_MODEL` | `gpt-4o` | Model name |
 | `PORT` | `3001` | Express server port |
@@ -446,20 +434,7 @@ All settings via `.env` (see `.env.example`):
 
 ### Using alternative backends
 
-```bash
-# OpenAI direct
-COPILOT_API_ENDPOINT=https://api.openai.com/v1/chat/completions
-GITHUB_TOKEN=sk-...
-
-# Azure OpenAI
-COPILOT_API_ENDPOINT=https://YOUR.openai.azure.com/openai/deployments/YOUR-DEPLOY/chat/completions?api-version=2024-02-01
-GITHUB_TOKEN=your-azure-key
-
-# Ollama (local)
-COPILOT_API_ENDPOINT=http://localhost:11434/v1/chat/completions
-COPILOT_MODEL=llama3
-GITHUB_TOKEN=unused
-```
+See [Authentication](#authentication) for examples of swapping in OpenAI, Azure OpenAI, or Ollama.
 
 ---
 
@@ -469,13 +444,13 @@ GITHUB_TOKEN=unused
 
 - Node.js 20+, npm 10+
 - Docker Desktop (running)
-- GitHub account with Copilot access (for premium mode)
+- GitHub account with a Personal Access Token
 
 ### Setup
 
 ```bash
 npm run setup          # Install all deps + build Docker base image
-copy .env.example .env # Create config (add GITHUB_TOKEN if not using OAuth)
+copy .env.example .env # Create config — add your GITHUB_TOKEN
 npm run dev            # Start server + client
 ```
 

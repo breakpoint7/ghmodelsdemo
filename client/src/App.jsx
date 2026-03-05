@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import AuthGate from './components/AuthGate';
 import ChatPanel from './components/ChatPanel';
 import PreviewPanel from './components/PreviewPanel';
+import FilesPanel from './components/FilesPanel';
 import Sidebar from './components/Sidebar';
 import {
   createProject,
@@ -10,6 +11,7 @@ import {
   deleteProject,
   startProject,
   getProject,
+  getModels,
 } from './services/api';
 
 export default function App() {
@@ -29,12 +31,21 @@ function AppContent() {
   const [status, setStatus] = useState('');
   const [showNew, setShowNew] = useState(false);
   const [previewRefresh, setPreviewRefresh] = useState(0);
+  const [showFiles, setShowFiles] = useState(false);
+  const [selectedModel, setSelectedModel] = useState('');
+  const [availableModels, setAvailableModels] = useState([]);
 
   const active = projects.find((p) => p.id === activeId);
 
-  /* ---- load project list on mount -------------------------------- */
+  /* ---- load project list + models on mount ----------------------- */
   useEffect(() => {
     listProjects().then(setProjects).catch(console.error);
+    getModels()
+      .then((data) => {
+        setAvailableModels(data.models);
+        setSelectedModel(data.defaultModel);
+      })
+      .catch(console.error);
   }, []);
 
   /* ---- project actions ------------------------------------------- */
@@ -162,7 +173,7 @@ function AppContent() {
             setGenerating(false);
             setStatus('');
           },
-        });
+        }, { model: selectedModel });
       } catch (err) {
         setMessages((prev) => ({
           ...prev,
@@ -175,10 +186,12 @@ function AppContent() {
         setStatus('');
       }
     },
-    [activeId, generating],
+    [activeId, generating, selectedModel],
   );
 
   /* ---- render ---------------------------------------------------- */
+  const rightPanelView = showFiles ? 'files' : 'preview';
+
   return (
     <div className="app">
       <Sidebar
@@ -200,6 +213,37 @@ function AppContent() {
                   {status}
                 </div>
               )}
+              <div className="header-spacer" />
+              <span className="auth-badge auth-badge-ok">✦ GitHub Models</span>
+              <div className="model-selector">
+                <select
+                  value={selectedModel}
+                  onChange={(e) => setSelectedModel(e.target.value)}
+                  title="Choose AI model"
+                >
+                  {availableModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.provider})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="view-toggle">
+                <button
+                  className={rightPanelView === 'preview' ? 'active' : ''}
+                  onClick={() => setShowFiles(false)}
+                  title="Show preview"
+                >
+                  Preview
+                </button>
+                <button
+                  className={rightPanelView === 'files' ? 'active' : ''}
+                  onClick={() => setShowFiles(true)}
+                  title="Show source files"
+                >
+                  Code
+                </button>
+              </div>
             </div>
             <div className="workspace-area">
               <ChatPanel
@@ -207,13 +251,21 @@ function AppContent() {
                 onSend={handleSend}
                 isGenerating={generating}
               />
-              <PreviewPanel
-                url={previewUrl}
-                isLoading={generating || startingPreview}
-                refreshSignal={previewRefresh}
-                onStartPreview={handleStartPreview}
-                hasProject={!!active}
-              />
+              {showFiles ? (
+                <FilesPanel
+                  projectId={activeId}
+                  onClose={() => setShowFiles(false)}
+                  refreshSignal={previewRefresh}
+                />
+              ) : (
+                <PreviewPanel
+                  url={previewUrl}
+                  isLoading={generating || startingPreview}
+                  refreshSignal={previewRefresh}
+                  onStartPreview={handleStartPreview}
+                  hasProject={!!active}
+                />
+              )}
             </div>
           </>
         ) : (

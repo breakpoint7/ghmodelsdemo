@@ -1,17 +1,4 @@
 import config from '../config.js';
-import { copilotAuth } from './copilot-auth.js';
-
-/* ---- Copilot API constants --------------------------------------- */
-const COPILOT_CHAT_ENDPOINT =
-  'https://api.githubcopilot.com/chat/completions';
-
-/* Copilot-specific headers that identify us as a valid integration */
-const COPILOT_HEADERS = {
-  'Editor-Version': 'vscode/1.96.0',
-  'Editor-Plugin-Version': 'copilot-chat/0.24.0',
-  'Copilot-Integration-Id': 'vscode-chat',
-  'Openai-Intent': 'conversation-panel',
-};
 
 /* ------------------------------------------------------------------ */
 /*  System prompt — instructs the model to generate Vite + React apps */
@@ -40,52 +27,39 @@ CRITICAL RULES:
 /* ------------------------------------------------------------------ */
 export class CopilotService {
   constructor() {
-    this.fallbackEndpoint = config.github.endpoint;
-    this.fallbackApiKey = config.github.token;
+    this.endpoint = config.github.endpoint;
+    this.apiKey = config.github.token;
     this.model = config.github.model;
-    // Token budget — generous when using Copilot API, conservative for Models API
     this.maxInputChars = 28_000;
+    this.maxFileContext = 8_000;
+    this.maxOutputTokens = 8_192;
   }
 
   /**
-   * Returns { endpoint, token, headers, maxTokens } based on auth state.
-   * If signed into Copilot → use the Copilot API with premium limits.
-   * Otherwise → fall back to GitHub Models / configured endpoint.
+   * Returns { endpoint, token, headers, maxTokens }.
+   * Uses the GitHub Models API (or any configured OpenAI-compatible endpoint).
    */
-  async _getApiConfig() {
-    const copilotToken = await copilotAuth.getToken().catch(() => null);
-
-    if (copilotToken) {
-      return {
-        endpoint: COPILOT_CHAT_ENDPOINT,
-        token: copilotToken,
-        headers: { ...COPILOT_HEADERS },
-        maxTokens: 16384,    // Copilot premium allows much larger responses
-        isCopilot: true,
-      };
-    }
-
-    // Fallback to GitHub Models / manual endpoint
-    if (!this.fallbackApiKey) {
+  _getApiConfig() {
+    if (!this.apiKey) {
       throw new Error(
-        'Not authenticated. Sign in with GitHub Copilot, or set GITHUB_TOKEN in .env.',
+        'GITHUB_TOKEN is not set. Add it to your .env file to use the GitHub Models API.',
       );
     }
     return {
-      endpoint: this.fallbackEndpoint,
-      token: this.fallbackApiKey,
+      endpoint: this.endpoint,
+      token: this.apiKey,
       headers: {},
-      maxTokens: 8192,
-      isCopilot: false,
+      maxTokens: this.maxOutputTokens,
     };
   }
 
   /* ---------- non-streaming generate (used by auto-fix) ---------- */
-  async generate(conversation, currentFiles = {}) {
-    const api = await this._getApiConfig();
-    const messages = this._buildMessages(conversation, currentFiles, api.isCopilot);
+  async generate(conversation, currentFiles = {}, { model } = {}) {
+    const api = this._getApiConfig();
+    const messages = this._buildMessages(conversation, currentFiles);
+    const useModel = model || this.model;
 
-    console.log(`     🚀 API: ${api.isCopilot ? 'Copilot (premium)' : 'GitHub Models (fallback)'} — max_tokens=${api.maxTokens}`);
+    console.log(`     🚀 GitHub Models API — model=${useModel}, max_tokens=${api.maxTokens}`);
 
     const response = await fetch(api.endpoint, {
       method: 'POST',
@@ -95,7 +69,7 @@ export class CopilotService {
         ...api.headers,
       },
       body: JSON.stringify({
-        model: this.model,
+        model: useModel,
         messages,
         temperature: 0.2,
         max_tokens: api.maxTokens,
@@ -105,22 +79,23 @@ export class CopilotService {
 
     if (!response.ok) {
       const body = await response.text();
-      throw new Error(`Copilot API ${response.status}: ${body}`);
+      throw new Error(`GitHub Models API ${response.status}: ${body}`);
     }
 
     const data = await response.json();
     const content = data.choices?.[0]?.message?.content;
-    if (!content) throw new Error('Empty response from Copilot API');
+    if (!content) throw new Error('Empty response from GitHub Models API');
 
     return this._parseResponse(content);
   }
 
   /* ---------- streaming generate --------------------------------- */
-  async *generateStream(conversation, currentFiles = {}) {
-    const api = await this._getApiConfig();
-    const messages = this._buildMessages(conversation, currentFiles, api.isCopilot);
+  async *generateStream(conversation, currentFiles = {}, { model } = {}) {
+    const api = this._getApiConfig();
+    const messages = this._buildMessages(conversation, currentFiles);
+    const useModel = model || this.model;
 
-    console.log(`     🚀 API: ${api.isCopilot ? 'Copilot (premium)' : 'GitHub Models (fallback)'} — max_tokens=${api.maxTokens}`);
+    console.log(`     🚀 GitHub Models API — model=${useModel}, max_tokens=${api.maxTokens}`);
 
     const response = await fetch(api.endpoint, {
       method: 'POST',
@@ -130,7 +105,7 @@ export class CopilotService {
         ...api.headers,
       },
       body: JSON.stringify({
-        model: this.model,
+        model: useModel,
         messages,
         temperature: 0.2,
         max_tokens: api.maxTokens,
@@ -140,7 +115,7 @@ export class CopilotService {
 
     if (!response.ok) {
       const body = await response.text();
-      throw new Error(`Copilot API ${response.status}: ${body}`);
+      throw new Error(`GitHub Models API ${response.status}: ${body}`);
     }
 
     let fullContent = '';
@@ -217,7 +192,7 @@ export class CopilotService {
   }
 
   /* ---------- auto-fix helper ------------------------------------ */
-  async fixBuildErrors(conversation, currentFiles, errorLog) {
+  async fixBuildErrors(conversation, currentFiles, errorLog, { model } = {}) {
     // Detect missing imports specifically
     const missingImports = [];
     const importRe = /Failed to resolve import "([^"]+)"/g;
@@ -251,7 +226,7 @@ export class CopilotService {
       ...(lastUserMsg ? [lastUserMsg] : []),
       { role: 'user', content: fixInstruction },
     ];
-    return this.generate(fixConversation, currentFiles);
+    return this.generate(fixConversation, currentFiles, { model });
   }
 
   /* ---------- internal helpers ----------------------------------- */
@@ -259,12 +234,8 @@ export class CopilotService {
     return messages.reduce((sum, m) => sum + m.content.length, 0);
   }
 
-  _buildMessages(conversation, currentFiles, isCopilot = false) {
+  _buildMessages(conversation, currentFiles) {
     const messages = [{ role: 'system', content: SYSTEM_PROMPT }];
-
-    // When using Copilot premium, we have much more budget
-    const maxFileCtx = isCopilot ? 40_000 : 8_000;
-    const maxInput = isCopilot ? 100_000 : this.maxInputChars;
 
     // ---- inject current file snapshot ----
     if (Object.keys(currentFiles).length > 0) {
@@ -275,7 +246,7 @@ export class CopilotService {
       );
       for (const [path, content] of entries) {
         const block = `\n--- ${path} ---\n${content}\n`;
-        if (used + block.length > maxFileCtx) {
+        if (used + block.length > this.maxFileContext) {
           ctx += `\n(… more files omitted to save context)\n`;
           break;
         }
@@ -286,7 +257,7 @@ export class CopilotService {
     }
 
     // ---- append conversation history (trimmed to budget) ----
-    const budgetChars = maxInput - this._estimateChars(messages);
+    const budgetChars = this.maxInputChars - this._estimateChars(messages);
     const trimmed = this._trimConversation(conversation, budgetChars);
     for (const msg of trimmed) {
       messages.push({ role: msg.role, content: msg.content });

@@ -37,6 +37,20 @@ export async function startProject(id) {
   return res.json();
 }
 
+export async function getProjectFiles(id) {
+  const res = await fetch(`${API}/projects/${id}/files`);
+  if (!res.ok) throw new Error('Failed to fetch project files');
+  return res.json();
+}
+
+/* ---- Models ------------------------------------------------------- */
+
+export async function getModels() {
+  const res = await fetch(`${API}/auth/models`);
+  if (!res.ok) throw new Error('Failed to fetch models');
+  return res.json();
+}
+
 /* ---- Chat (SSE) --------------------------------------------------- */
 
 /**
@@ -46,11 +60,11 @@ export async function startProject(id) {
  * @param {string}   message
  * @param {Object}   handlers  – { onChunk, onMessage, onStatus, onFiles, onError, onDone }
  */
-export async function sendMessage(projectId, message, handlers = {}) {
+export async function sendMessage(projectId, message, handlers = {}, { model } = {}) {
   const res = await fetch(`${API}/chat/${projectId}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({ message, model: model || undefined }),
   });
 
   if (!res.ok) {

@@ -13,6 +13,15 @@ export default {
       process.env.COPILOT_API_ENDPOINT ||
       'https://models.inference.ai.azure.com/chat/completions',
     model: process.env.COPILOT_MODEL || 'gpt-4o',
+    availableModels: [
+      { id: 'gpt-4o', name: 'GPT-4o', provider: 'OpenAI' },
+      { id: 'gpt-4o-mini', name: 'GPT-4o Mini', provider: 'OpenAI' },
+      { id: 'o3-mini', name: 'o3-mini', provider: 'OpenAI' },
+      { id: 'Mistral-Large-2411', name: 'Mistral Large', provider: 'Mistral AI' },
+      { id: 'DeepSeek-R1', name: 'DeepSeek-R1', provider: 'DeepSeek' },
+      { id: 'Llama-3.3-70B-Instruct', name: 'Llama 3.3 70B', provider: 'Meta' },
+      { id: 'Codestral-2501', name: 'Codestral', provider: 'Mistral AI' },
+    ],
   },
   workspace: {
     dir: resolve(__dirname, '..', process.env.WORKSPACE_DIR || './workspace'),

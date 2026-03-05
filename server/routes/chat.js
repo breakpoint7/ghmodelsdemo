@@ -15,7 +15,7 @@ function sse(res, event, data) {
 
 chatRouter.post('/:projectId', async (req, res) => {
   const { projectId } = req.params;
-  const { message } = req.body;
+  const { message, model } = req.body;
 
   const project = projectService.getProject(projectId);
   if (!project) return res.status(404).json({ error: 'Project not found' });
@@ -45,6 +45,7 @@ chatRouter.post('/:projectId', async (req, res) => {
     for await (const chunk of copilotService.generateStream(
       conversation,
       currentFiles,
+      { model },
     )) {
       if (chunk.type === 'chunk') {
         sse(res, 'chunk', { content: chunk.content });
@@ -129,7 +130,7 @@ chatRouter.post('/:projectId', async (req, res) => {
             type: 'error',
             message: 'Compile errors detected — attempting auto‑fix…',
           });
-          await autoFix(projectId, conversation, projectService.getProjectFiles(projectId), errorText, res);
+          await autoFix(projectId, conversation, projectService.getProjectFiles(projectId), errorText, res, 1, model);
         } else {
           projectService.updateProject(projectId, { status: 'running' });
           sse(res, 'status', {
@@ -145,7 +146,7 @@ chatRouter.post('/:projectId', async (req, res) => {
           message: 'Build may have errors — attempting auto‑fix…',
           logs: logs.slice(-2000),
         });
-        await autoFix(projectId, conversation, currentFiles, logs, res);
+        await autoFix(projectId, conversation, currentFiles, logs, res, 1, model);
       }
     } else {
       // --- Container already running ---
@@ -182,6 +183,8 @@ chatRouter.post('/:projectId', async (req, res) => {
           projectService.getProjectFiles(projectId),
           errorText,
           res,
+          1,
+          model,
         );
       } else {
         console.log('     ✅ No compile errors — sending ready event');
@@ -210,6 +213,7 @@ async function autoFix(
   errorLogs,
   res,
   attempt = 1,
+  model,
 ) {
   const MAX_ATTEMPTS = 3;
   if (attempt > MAX_ATTEMPTS) {
@@ -229,6 +233,7 @@ async function autoFix(
       conversation,
       currentFiles,
       errorLogs,
+      { model },
     );
 
     if (Object.keys(result.files).length > 0) {
@@ -274,6 +279,7 @@ async function autoFix(
         freshLogs,
         res,
         attempt + 1,
+        model,
       );
     }
   } catch (err) {
