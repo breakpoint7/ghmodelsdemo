@@ -1,6 +1,6 @@
 # Copilot Spark — Architecture Reference
 
-> **Last updated:** March 2026 · A GitHub Models API–powered app builder that generates complete React + Vite applications inside Docker containers from natural language descriptions.
+> **Last updated:** March 2026 · A GitHub Models API–powered app builder that generates complete React + Vite applications from natural language descriptions. Runs generated apps in either local Docker containers or Azure Container Apps (ACA) Dynamic Sessions.
 
 ---
 
@@ -10,7 +10,9 @@
 - [Project Structure](#project-structure)
 - [Authentication](#authentication)
 - [Code Generation Flow](#code-generation-flow)
+- [Runtime Architecture](#runtime-architecture)
 - [Docker Container Management](#docker-container-management)
+- [ACA Dynamic Sessions](#aca-dynamic-sessions)
 - [Auto-Fix Loop](#auto-fix-loop)
 - [Token & Context Management](#token--context-management)
 - [API Reference](#api-reference)
@@ -21,6 +23,8 @@
 ---
 
 ## Overview
+
+### Docker Mode
 
 ```
 ┌─────────────┐   describe app   ┌──────────────┐  generate code  ┌───────────────────┐
@@ -36,12 +40,32 @@
                                   └──────────────┘
 ```
 
+### ACA Mode
+
+```
+┌─────────────┐   describe app   ┌──────────────┐  generate code  ┌───────────────────┐
+│   Browser    │ ──────────────▶  │  Express API  │ ─────────────▶ │ GitHub Models API │
+│  React/Vite  │   (SSE stream)  │  (port 3001)  │                │ (OpenAI-compat)   │
+│  port 5174   │                  └──────┬───────┘                └───────────────────┘
+└──────┬───────┘                         │
+       │ iframe                          │ GET /__api/write (file updates)
+       │                                 │ Azure DefaultAzureCredential
+       │   ┌──────────────┐              ▼
+       └──▶│ Preview Proxy │───▶ ACA Dynamic Sessions (per-project)
+           │ (port 3002)  │     ┌──────────────────────────────┐
+           └──────────────┘     │ aca-proxy (:5173) → Vite     │
+                                │   (:5174) + spark-api plugin │
+                                └──────────────────────────────┘
+```
+
 **Core loop:**
 1. User describes an app in natural language
 2. Server sends the description + existing file context to the GitHub Models API
 3. The model returns structured JSON with complete file contents
-4. Server writes files to disk and starts/updates a Docker container running Vite
-5. Browser shows a live preview via iframe
+4. Server writes files to disk and either:
+   - **Docker mode:** starts/updates a local Docker container with bind-mounted source
+   - **ACA mode:** pushes files to a remote ACA session via GET-based API
+5. Browser shows a live preview via iframe (direct in Docker, proxied in ACA)
 6. User iterates via continued chat — auto-fix handles build errors
 
 ---
@@ -67,31 +91,45 @@ copilot-spark/
 │       ├── components/
 │       │   ├── AuthGate.jsx        # Token-check gate / setup instructions
 │       │   ├── ChatPanel.jsx       # Messages + input + suggestion chips
+│       │   ├── FilesPanel.jsx      # Code viewer panel (toggle: Preview ↔ Code)
 │       │   ├── MessageBubble.jsx   # User/assistant/error message rendering
 │       │   ├── PreviewPanel.jsx    # Iframe preview + toolbar (refresh, open in tab)
 │       │   └── Sidebar.jsx         # Project list with status indicators
 │       └── services/
-│           ├── api.js              # REST + SSE: projects CRUD, chat streaming
+│           ├── api.js              # REST + SSE: projects CRUD, chat streaming, activate
 │           └── auth.js             # Auth status check
 │
 ├── server/                         # Express API (port 3001)
 │   ├── package.json                # express, cors, dockerode, dotenv, uuid
 │   ├── config.js                   # Loads .env → config object
-│   ├── index.js                    # Boot: restore projects → clean Docker → listen
+│   ├── index.js                    # Boot sequence + ACA preview proxy (port 3002)
 │   ├── routes/
-│   │   ├── auth.js                 # /api/auth/* — token status check
+│   │   ├── auth.js                 # /api/auth/* — token status, available models
 │   │   ├── chat.js                 # /api/chat/:id — SSE-streamed generation + auto-fix
-│   │   └── projects.js             # /api/projects/* — CRUD, start/stop, logs, files
+│   │   └── projects.js             # /api/projects/* — CRUD, start/stop/activate, logs, files
 │   └── services/
 │       ├── copilot.js              # LLM: system prompt, streaming, JSON parsing, fix loop
-│       ├── docker.js               # Container lifecycle, port management, error detection
+│       ├── docker.js               # Docker container lifecycle, port management, error detection
+│       ├── aca-sessions.js         # ACA Dynamic Sessions: allocation, file push, error detection
+│       ├── runtime.js              # Runtime abstraction — selects Docker or ACA based on config
 │       └── project.js              # Filesystem CRUD, conversation persistence (.spark.json)
+│
+├── infra/                          # Azure deployment scripts for ACA mode
+│   ├── README.md                   # ACA deployment guide
+│   ├── deploy.ps1                  # PowerShell: provision RG + ACR + ACA + Session Pool
+│   ├── deploy.sh                   # Bash equivalent
+│   ├── teardown.ps1                # PowerShell: delete resource group
+│   └── teardown.sh                 # Bash equivalent
 │
 ├── templates/
 │   └── vite-react/                 # Scaffold copied into each new project
-│       ├── Dockerfile              # node:20-alpine → npm install + vite --host
+│       ├── Dockerfile              # Docker mode: node:20-alpine → npm install + vite
+│       ├── Dockerfile.aca          # ACA mode: bakes deps + aca-proxy + spark-api plugin
+│       ├── aca-proxy.cjs           # Reverse proxy: strips ?identifier= and ?api-version=
+│       ├── spark-api-plugin.js     # Vite plugin: GET /__api/write, POST /__api/files, health
+│       ├── vite.config.js          # Docker mode config (port 5173)
+│       ├── vite.config.aca.js      # ACA mode config (port 5174, includes spark-api plugin)
 │       ├── package.json            # Minimal: react, react-dom, vite
-│       ├── vite.config.js          # host 0.0.0.0, port 5173
 │       ├── index.html
 │       └── src/
 │           ├── App.jsx             # Placeholder
@@ -156,7 +194,7 @@ GITHUB_TOKEN=unused
 
 ```
 1. User types message in ChatPanel
-   └─▶ POST /api/chat/:projectId  { message: "Build a todo app" }
+   └─▶ POST /api/chat/:projectId  { message: "Build a todo app", model: "gpt-4o" }
 
 2. Server records message in conversation + reads current files from disk
 
@@ -171,9 +209,8 @@ GITHUB_TOKEN=unused
    ├─ event: message  →  assistant's human-readable explanation
    ├─ event: status   →  "Writing 2 file(s)…"
    ├─ event: files    →  { files: ["src/App.jsx", "src/App.css"] }
-   ├─ event: status   →  "Starting development server in Docker…"
-   ├─ event: status   →  "Installing dependencies & starting Vite…"
-   ├─ event: status   →  { type: 'ready', previewUrl: 'http://localhost:4000' }
+   ├─ event: status   →  "Starting development server…" (or "Pushing updated files…")
+   ├─ event: status   →  { type: 'ready', previewUrl }
    └─ event: done
 
 5. Client sets iframe src → live preview appears
@@ -216,6 +253,51 @@ The model is instructed to return exactly:
 
 ---
 
+## Runtime Architecture
+
+The app supports two runtime backends, selected by the `RUNTIME` environment variable. Both implement the same interface (defined in `runtime.js`):
+
+```
+init(), startProject(), stopProject(), getStatus(), getPort(),
+getPreviewUrl(), waitForReady(), checkForCompileErrors(),
+getLogs(), installDependencies()
+```
+
+| Feature | Docker (`docker.js`) | ACA (`aca-sessions.js`) |
+|---------|---------------------|------------------------|
+| Container | Local Docker Desktop | Azure Container Apps Session Pool |
+| File delivery | Bind mount (instant) | GET `/__api/write/{path}?c={base64url}` |
+| Preview access | Direct `http://localhost:{port}` | Proxy through Express (port 3002) |
+| Startup | ~5s (local image) | ~30-60s (cold), ~5s (warm pool) |
+| Dependencies | Docker Desktop required | Azure subscription + `az login` |
+| Isolation | Per-container, local | Per-session, cloud-hosted sandbox |
+
+### ACA File Push — Why GET?
+
+The ACA Dynamic Sessions data plane only forwards **GET** requests to custom containers. POST/PUT/DELETE all return 404. The solution:
+
+1. **`spark-api-plugin.js`** (Vite middleware in the container) exposes:
+   - `GET /__api/write/{filePath}?c={base64url-content}` — writes a single file
+   - `GET /__api/health` — health probe
+2. **`aca-proxy.cjs`** sits in front of Vite (port 5173 → 5174), stripping `identifier` and `api-version` query params that the ACA data plane injects
+3. The server only uploads `src/App.jsx` and `src/App.css` (AI-generated files). Template files (`vite.config.js`, `index.html`, `src/main.jsx`, `package.json`) are baked into the container image and must NOT be overwritten
+
+### ACA Preview Proxy
+
+In ACA mode, the Express server runs a second Express app on port 3002 that proxies iframe requests to the ACA session:
+
+```
+Browser iframe (localhost:3002)
+  → previewApp middleware
+  → reads _activePreviewId (set by startProject or /api/projects/:id/activate)
+  → fetches {poolDataEndpoint}{path}?identifier={projectId}
+  → streams response back to iframe
+```
+
+This allows the iframe to load with its own origin (`localhost:3002`), so Vite's absolute paths (`/src/main.jsx`, `/node_modules/.vite/...`) resolve correctly.
+
+---
+
 ## Docker Container Management
 
 ### Architecture
@@ -252,6 +334,53 @@ workspace/<id>/src/App.jsx   ──▶   /app/src/App.jsx        (bind mount, li
 - Sequential from `DOCKER_BASE_PORT` (default 4000)
 - `usedPorts` Set prevents collisions
 - Freed on container stop
+
+---
+
+## ACA Dynamic Sessions
+
+### Architecture
+
+- **Engine:** Azure Container Apps Session Pool (Custom Container type)
+- **Base image:** Built from `templates/vite-react/Dockerfile.aca` and pushed to Azure Container Registry
+- **One session per project:** identified by `projectId` as the session `identifier`
+- **Authentication:** `DefaultAzureCredential` from `@azure/identity` (supports `az login`, managed identity, service principal)
+
+### Container Image
+
+The ACA image (`Dockerfile.aca`) bakes in everything:
+
+```
+node:20-alpine
+├── /opt/viteapp/
+│   ├── package.json + node_modules/  (pre-installed)
+│   ├── vite.config.js               (ACA version: port 5174, includes sparkApi plugin)
+│   ├── spark-api-plugin.js          (GET /__api/write + health endpoints)
+│   ├── aca-proxy.cjs                (strips ?identifier= and ?api-version=)
+│   ├── index.html, src/main.jsx     (template files)
+│   └── src/App.jsx, src/App.css     (placeholder, overwritten by AI)
+```
+
+### Session Lifecycle
+
+| Operation | Details |
+|-----------|---------|
+| **Init** (server boot) | Resolves pool data endpoint via ARM API, verifies Azure credentials |
+| **Start** | Probes pool endpoint to allocate session pod (retries for 502/429 cold-starts) → uploads files via GET `/__api/write/` → runs `npm install` for new deps → sets up preview proxy |
+| **File push** | Individual `GET /__api/write/{path}?c={base64url}&identifier={id}` per file; validates response is JSON (not Vite's SPA fallback) |
+| **Error detection** | Reads `/tmp/vite.log` via exec, probes preview URL for `vite-error-overlay` |
+| **Stop** | DELETE session via data plane API |
+
+### Protected Files
+
+When pushing code to a running session, only AI-generated files are uploaded:
+
+| Uploaded (overwritten each turn) | Protected (baked into image, never overwritten) |
+|----------------------------------|-------------------------------------------------|
+| `src/App.jsx` | `vite.config.js` (ACA version with spark-api plugin) |
+| `src/App.css` | `index.html`, `src/main.jsx`, `package.json` |
+
+This is critical — uploading the local `vite.config.js` (Docker mode, no plugin) would destroy the ACA container's ability to receive file writes.
 
 ---
 
@@ -333,7 +462,8 @@ Code Written → Vite Starts → Error Detected?
 
 | Method | Endpoint | Body | Response |
 |--------|----------|------|----------|
-| `GET` | `/api/auth/status` | — | `{ status, message }` |
+| `GET` | `/api/auth/status` | — | `{ status, message, runtime }` |
+| `GET` | `/api/auth/models` | — | `{ models: [{ id, name, provider }], defaultModel }` |
 
 **Status values:** `authenticated`, `no-token`
 
@@ -345,16 +475,19 @@ Code Written → Vite Starts → Error Detected?
 | `POST` | `/api/projects` | `{ name, description? }` | Project object |
 | `GET` | `/api/projects/:id` | — | Project object + container status |
 | `DELETE` | `/api/projects/:id` | — | `{ ok: true }` |
-| `POST` | `/api/projects/:id/start` | — | `{ port, previewUrl }` |
+| `POST` | `/api/projects/:id/start` | — | `{ previewUrl, ready }` |
 | `POST` | `/api/projects/:id/stop` | — | `{ ok: true }` |
+| `POST` | `/api/projects/:id/activate` | — | `{ previewUrl, active }` |
 | `GET` | `/api/projects/:id/logs` | — | `{ logs }` |
 | `GET` | `/api/projects/:id/files` | — | `{ "src/App.jsx": "content", ... }` |
+
+The `activate` endpoint switches the ACA preview proxy to the selected project's session without restarting it. It's called by the client when clicking a project in the sidebar.
 
 ### Chat (`/api/chat`) — SSE
 
 | Method | Endpoint | Body | Response |
 |--------|----------|------|----------|
-| `POST` | `/api/chat/:projectId` | `{ message }` | SSE stream |
+| `POST` | `/api/chat/:projectId` | `{ message, model? }` | SSE stream |
 
 **SSE Event Types:**
 
@@ -382,19 +515,26 @@ Code Written → Vite Starts → Error Detected?
 ```
 <App>
   └── <AuthGate>                    # Checks token config, shows setup or renders app
-       ├── auth-bar (fixed top-right: badge)
        └── <AppContent>
             ├── <Sidebar>           # Project list + new/delete
             └── main-content
-                 ├── project-header (name + status badge)
+                 ├── project-header
+                 │    ├── name + status badge
+                 │    ├── runtime badge (☁ ACA Sessions / 🐳 Docker)
+                 │    ├── auth badge (✦ GitHub Models)
+                 │    ├── model selector (<select> from /api/auth/models)
+                 │    └── view toggle (Preview ↔ Code)
                  └── workspace-area
                       ├── <ChatPanel>        # Messages + input
                       │    ├── suggestions   # Quick-start chips (todo, weather, timer)
                       │    ├── <MessageBubble> × N
                       │    └── textarea + send button
-                      └── <PreviewPanel>     # Iframe + toolbar
+                      └── <PreviewPanel>     # Iframe + toolbar (when view=preview)
                            ├── toolbar (url, refresh, open-in-tab)
                            └── <iframe src={previewUrl} key={refreshKey} />
+                      └── <FilesPanel>       # Source viewer (when view=code)
+                           ├── file list
+                           └── syntax-highlighted content
 ```
 
 ### State Management
@@ -407,6 +547,10 @@ All state lives in `AppContent` via `useState`:
 - `previewRefresh` — counter incremented on `ready` status to force iframe reload
 - `generating` — loading flag
 - `status` — current status text
+- `showFiles` — toggles between Preview and Code panels
+- `selectedModel` — currently selected AI model
+- `availableModels` — models from `/api/auth/models`
+- `runtime` — `'docker'` or `'aca'` (from auth status)
 
 ### Preview Refresh Strategy
 
@@ -429,8 +573,11 @@ All settings via `.env` (see `.env.example`):
 | `COPILOT_MODEL` | `gpt-4o` | Model name |
 | `PORT` | `3001` | Express server port |
 | `WORKSPACE_DIR` | `./workspace` | Generated project storage |
-| `DOCKER_BASE_PORT` | `4000` | First container port |
-| `DOCKER_IMAGE` | `copilot-spark-base` | Docker image tag |
+| `RUNTIME` | `docker` | Runtime backend: `docker` or `aca` |
+| `DOCKER_BASE_PORT` | `4000` | First container port (Docker mode) |
+| `DOCKER_IMAGE` | `copilot-spark-base` | Docker image tag (Docker mode) |
+| `ACA_POOL_ENDPOINT` | — | ARM resource path for ACA Session Pool (ACA mode) |
+| `PREVIEW_PORT` | `3002` | Port for ACA preview proxy (ACA mode) |
 
 ### Using alternative backends
 
@@ -443,15 +590,27 @@ See [Authentication](#authentication) for examples of swapping in OpenAI, Azure 
 ### Prerequisites
 
 - Node.js 20+, npm 10+
-- Docker Desktop (running)
+- **Docker mode:** Docker Desktop (running)
+- **ACA mode:** Azure subscription, Azure CLI (`az login`), `@azure/identity` package
 - GitHub account with a Personal Access Token
 
-### Setup
+### Setup — Docker Mode
 
 ```bash
 npm run setup          # Install all deps + build Docker base image
 copy .env.example .env # Create config — add your GITHUB_TOKEN
 npm run dev            # Start server + client
+```
+
+### Setup — ACA Mode
+
+```bash
+npm run setup:aca           # Install deps + @azure/identity (no Docker build)
+.\infra\deploy.ps1          # Provision Azure resources (or ./infra/deploy.sh on Linux)
+# Copy ACA_POOL_ENDPOINT from script output into .env
+# Set RUNTIME=aca in .env
+az login
+npm run dev
 ```
 
 Open `http://localhost:5174`
@@ -461,10 +620,13 @@ Open `http://localhost:5174`
 | Script | Description |
 |--------|-------------|
 | `npm run setup` | Full setup: install root + server + client deps, build Docker image |
+| `npm run setup:aca` | ACA setup: install deps + `@azure/identity` (no Docker needed) |
 | `npm run dev` | Start server + client concurrently |
 | `npm run dev:server` | Server only (with `--watch`) |
 | `npm run dev:client` | Client only |
 | `npm run docker:build-base` | Rebuild Docker base image |
+| `npm run deploy:aca` | Run `infra/deploy.ps1` |
+| `npm run teardown:aca` | Run `infra/teardown.ps1` |
 
 ### Project Persistence
 

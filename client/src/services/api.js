@@ -37,6 +37,12 @@ export async function startProject(id) {
   return res.json();
 }
 
+export async function activateProject(id) {
+  const res = await fetch(`${API}/projects/${id}/activate`, { method: 'POST' });
+  if (!res.ok) return { previewUrl: null, active: false };
+  return res.json();
+}
+
 export async function getProjectFiles(id) {
   const res = await fetch(`${API}/projects/${id}/files`);
   if (!res.ok) throw new Error('Failed to fetch project files');

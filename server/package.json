@@ -8,6 +8,7 @@
     "start": "node index.js"
   },
   "dependencies": {
+    "@azure/identity": "^4.13.0",
     "cors": "^2.8.5",
     "dockerode": "^4.0.4",
     "dotenv": "^16.4.7",

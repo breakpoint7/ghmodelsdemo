@@ -9,6 +9,7 @@ Thumbs.db
 .env
 .env.local
 .env.*.local
+infra/.deploy-config.json
 
 # Editor
 .vscode/

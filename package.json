@@ -9,7 +9,10 @@
     "dev:server": "cd server && npm run dev",
     "dev:client": "cd client && npm run dev",
     "docker:build-base": "docker build -t copilot-spark-base ./templates/vite-react",
-    "setup": "npm install && npm run install:all && npm run docker:build-base"
+    "setup": "npm install && npm run install:all && npm run docker:build-base",
+    "setup:aca": "npm install && npm run install:all && cd server && npm install @azure/identity",
+    "deploy:aca": "powershell -ExecutionPolicy Bypass -File ./infra/deploy.ps1",
+    "teardown:aca": "powershell -ExecutionPolicy Bypass -File ./infra/teardown.ps1"
   },
   "devDependencies": {
     "concurrently": "^9.1.0"

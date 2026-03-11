@@ -10,9 +10,11 @@ import {
   sendMessage,
   deleteProject,
   startProject,
+  activateProject,
   getProject,
   getModels,
 } from './services/api';
+import { getAuthStatus } from './services/auth';
 
 export default function App() {
   return (
@@ -34,6 +36,7 @@ function AppContent() {
   const [showFiles, setShowFiles] = useState(false);
   const [selectedModel, setSelectedModel] = useState('');
   const [availableModels, setAvailableModels] = useState([]);
+  const [runtime, setRuntime] = useState('docker');
 
   const active = projects.find((p) => p.id === activeId);
 
@@ -46,6 +49,11 @@ function AppContent() {
         setSelectedModel(data.defaultModel);
       })
       .catch(console.error);
+    getAuthStatus()
+      .then((data) => {
+        if (data.runtime) setRuntime(data.runtime);
+      })
+      .catch(() => {});
   }, []);
 
   /* ---- project actions ------------------------------------------- */
@@ -69,8 +77,22 @@ function AppContent() {
 
   const handleSelect = async (id) => {
     setActiveId(id);
-    const p = projects.find((x) => x.id === id);
-    setPreviewUrl(p?.port ? `http://localhost:${p.port}` : null);
+
+    // Tell the server to switch the preview proxy to this project
+    try {
+      const { previewUrl: url, active } = await activateProject(id);
+      if (active && url) {
+        setPreviewUrl(url);
+        setPreviewRefresh((k) => k + 1);
+      } else {
+        // Session not running — show no preview
+        const p = projects.find((x) => x.id === id);
+        setPreviewUrl(p?.previewUrl || null);
+      }
+    } catch {
+      const p = projects.find((x) => x.id === id);
+      setPreviewUrl(p?.previewUrl || null);
+    }
 
     // Load conversation history if we don't have it yet
     if (!messages[id]) {
@@ -100,10 +122,9 @@ function AppContent() {
       const { previewUrl: url } = await startProject(activeId);
       setPreviewUrl(url);
       setPreviewRefresh((k) => k + 1);
-      const port = parseInt(new URL(url).port, 10);
       setProjects((prev) =>
         prev.map((p) =>
-          p.id === activeId ? { ...p, port, status: 'running' } : p,
+          p.id === activeId ? { ...p, previewUrl: url, status: 'running' } : p,
         ),
       );
       setStatus('');
@@ -144,11 +165,10 @@ function AppContent() {
               setPreviewUrl(data.previewUrl);
               // Force iframe refresh so updated content is shown
               setPreviewRefresh((k) => k + 1);
-              const port = parseInt(new URL(data.previewUrl).port, 10);
               setProjects((prev) =>
                 prev.map((p) =>
                   p.id === activeId
-                    ? { ...p, port, status: 'running' }
+                    ? { ...p, previewUrl: data.previewUrl, status: 'running' }
                     : p,
                 ),
               );
@@ -214,6 +234,9 @@ function AppContent() {
                 </div>
               )}
               <div className="header-spacer" />
+              <span className={`runtime-badge runtime-${runtime}`}>
+                {runtime === 'aca' ? '☁ ACA Sessions' : '🐳 Docker'}
+              </span>
               <span className="auth-badge auth-badge-ok">✦ GitHub Models</span>
               <div className="model-selector">
                 <select

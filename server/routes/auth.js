@@ -10,12 +10,14 @@ authRouter.get('/status', (_req, res) => {
     return res.json({
       status: 'authenticated',
       message: `Using GitHub Models API (${config.github.model})`,
+      runtime: config.runtime,
     });
   }
 
   res.json({
     status: 'no-token',
     message: 'GITHUB_TOKEN is not set. Add it to your .env file.',
+    runtime: config.runtime,
   });
 });
 

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { copilotService } from '../services/copilot.js';
 import { projectService } from '../services/project.js';
-import { dockerService } from '../services/docker.js';
+import { runtimeService } from '../services/runtime.js';
 
 export const chatRouter = Router();
 
@@ -97,33 +97,34 @@ chatRouter.post('/:projectId', async (req, res) => {
       });
     }
 
-    /* 6. Ensure the container is running */
-    const containerStatus = await dockerService.getStatus(projectId);
+    /* 6. Ensure the container/session is running */
+    const runtime = runtimeService();
+    const containerStatus = await runtime.getStatus(projectId);
 
     if (!containerStatus.running) {
       // --- First run or restart ---
       sse(res, 'status', {
         type: 'starting',
-        message: 'Starting development server in Docker…',
+        message: 'Starting development server…',
       });
 
-      const { port } = await dockerService.startProject(
+      await runtime.startProject(
         projectId,
         project.path,
       );
-      projectService.updateProject(projectId, { port, status: 'building' });
+      projectService.updateProject(projectId, { status: 'building' });
 
       sse(res, 'status', {
         type: 'building',
         message: 'Installing dependencies & starting Vite…',
       });
 
-      const ready = await dockerService.waitForReady(projectId, 90000);
+      const ready = await runtime.waitForReady(projectId, 90000);
 
       if (ready) {
         // Vite is responding, but check for compile errors (error overlay)
         await sleep(2000);
-        const { hasErrors, errorText } = await dockerService.checkForCompileErrors(projectId);
+        const { hasErrors, errorText } = await runtime.checkForCompileErrors(projectId);
 
         if (hasErrors) {
           sse(res, 'status', {
@@ -132,15 +133,16 @@ chatRouter.post('/:projectId', async (req, res) => {
           });
           await autoFix(projectId, conversation, projectService.getProjectFiles(projectId), errorText, res, 1, model);
         } else {
+          const previewUrl = runtime.getPreviewUrl(projectId);
           projectService.updateProject(projectId, { status: 'running' });
           sse(res, 'status', {
             type: 'ready',
             message: 'App is ready!',
-            previewUrl: `http://localhost:${port}`,
+            previewUrl,
           });
         }
       } else {
-        const logs = await dockerService.getLogs(projectId);
+        const logs = await runtime.getLogs(projectId);
         sse(res, 'status', {
           type: 'error',
           message: 'Build may have errors — attempting auto‑fix…',
@@ -149,27 +151,43 @@ chatRouter.post('/:projectId', async (req, res) => {
         await autoFix(projectId, conversation, currentFiles, logs, res, 1, model);
       }
     } else {
-      // --- Container already running ---
+      // --- Container/session already running ---
+
+      // For ACA sessions, push updated files to the remote container.
+      // (Docker uses bind mounts so local writes are instantly visible.)
+      if (runtime._uploadProjectFiles && fileKeys.length > 0) {
+        sse(res, 'status', {
+          type: 'uploading',
+          message: 'Pushing updated files to session…',
+        });
+        try {
+          const sessionId = projectId;
+          await runtime._uploadProjectFiles(sessionId, project.path);
+        } catch (err) {
+          console.warn(`  ⚠  File re-upload failed: ${err.message}`);
+        }
+      }
+
       if (hasDeps) {
         sse(res, 'status', {
           type: 'installing',
           message: 'Installing new packages…',
         });
         try {
-          await dockerService.installDependencies(projectId);
+          await runtime.installDependencies(projectId);
         } catch (err) {
-          console.warn('npm install in container failed:', err.message);
+          console.warn('npm install in runtime failed:', err.message);
         }
       }
 
       // Let Vite pick up the file changes (watcher + HMR invalidation)
       await sleep(4000);
 
-      const port = dockerService.getPort(projectId);
-      console.log(`     📦 Container already running on port ${port}, checking for errors…`);
+      const previewUrl = runtime.getPreviewUrl(projectId);
+      console.log(`     📦 Runtime already active, checking for errors…`);
 
-      // Check for compile errors directly (don't re-check readiness — it's already up)
-      const { hasErrors, errorText } = await dockerService.checkForCompileErrors(projectId);
+      // Check for compile errors directly
+      const { hasErrors, errorText } = await runtime.checkForCompileErrors(projectId);
 
       if (hasErrors) {
         console.log('     ❌ Compile errors detected after update');
@@ -191,7 +209,7 @@ chatRouter.post('/:projectId', async (req, res) => {
         sse(res, 'status', {
           type: 'ready',
           message: 'Changes applied!',
-          previewUrl: `http://localhost:${port}`,
+          previewUrl,
         });
       }
     }
@@ -248,22 +266,23 @@ async function autoFix(
       );
       if (changed) {
         try {
-          await dockerService.installDependencies(projectId);
+          await runtime.installDependencies(projectId);
         } catch { /* best effort */ }
       }
     }
 
     await sleep(3000);
 
-    const port = dockerService.getPort(projectId);
-    const ready = await dockerService.waitForReady(projectId, 20000);
+    const runtime = runtimeService();
+    const ready = await runtime.waitForReady(projectId, 20000);
 
     if (ready) {
+      const previewUrl = runtime.getPreviewUrl(projectId);
       projectService.updateProject(projectId, { status: 'running' });
       sse(res, 'status', {
         type: 'ready',
         message: 'Fixed! App is ready.',
-        previewUrl: `http://localhost:${port}`,
+        previewUrl,
       });
       projectService.addConversationMessage(
         projectId,
@@ -271,7 +290,7 @@ async function autoFix(
         `[Auto-fix] ${result.message}`,
       );
     } else {
-      const freshLogs = await dockerService.getLogs(projectId);
+      const freshLogs = await runtime.getLogs(projectId);
       await autoFix(
         projectId,
         conversation,

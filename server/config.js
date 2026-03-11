@@ -7,6 +7,7 @@ dotenv.config({ path: resolve(__dirname, '..', '.env') });
 
 export default {
   port: parseInt(process.env.PORT || '3001'),
+  runtime: process.env.RUNTIME || 'docker', // 'docker' or 'aca'
   github: {
     token: process.env.GITHUB_TOKEN,
     endpoint:
@@ -29,6 +30,9 @@ export default {
   docker: {
     basePort: parseInt(process.env.DOCKER_BASE_PORT || '4000'),
     image: process.env.DOCKER_IMAGE || 'copilot-spark-base',
+  },
+  aca: {
+    poolEndpoint: process.env.ACA_POOL_ENDPOINT || '',
   },
   templates: {
     dir: resolve(__dirname, '..', 'templates'),

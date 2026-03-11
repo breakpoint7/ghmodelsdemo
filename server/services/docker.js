@@ -88,6 +88,16 @@ class DockerService {
     return this.containers.get(projectId)?.port ?? null;
   }
 
+  getPreviewUrl(projectId) {
+    const port = this.getPort(projectId);
+    return port ? `http://localhost:${port}` : null;
+  }
+
+  getDirectSessionUrl(projectId) {
+    // Docker mode — same as preview URL (no auth proxy needed)
+    return this.getPreviewUrl(projectId);
+  }
+
   /* ---- container lifecycle -------------------------------------- */
   async startProject(projectId, projectPath) {
     await this.stopProject(projectId); // clean up stale container

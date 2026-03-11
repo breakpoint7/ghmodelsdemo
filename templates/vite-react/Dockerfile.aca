@@ -1,0 +1,29 @@
+FROM node:20-alpine
+
+# Install into a path that ACA won't mount over.
+# ACA Dynamic Sessions may overlay /mnt or other paths.
+WORKDIR /opt/viteapp
+
+# Copy template files
+COPY package.json index.html ./
+COPY src/ ./src/
+
+# Copy the ACA-specific vite config (includes spark-api plugin for file writes)
+COPY vite.config.aca.js ./vite.config.js
+COPY spark-api-plugin.js ./
+
+# Copy the ACA proxy (strips ?identifier= before requests reach Vite)
+COPY aca-proxy.cjs ./
+
+# Install dependencies at build time
+RUN npm install
+
+# Ensure everything is writable (ACA may run as non-root)
+RUN chmod -R 777 /opt/viteapp
+
+EXPOSE 5173
+
+# Use shell form with explicit cd to guarantee correct working directory.
+# Start the proxy on :5173 (ACA ingress) and Vite on :5174 (internal).
+# The proxy strips ?identifier= so Vite never sees it.
+CMD ["sh", "-c", "cd /opt/viteapp && node aca-proxy.cjs & node node_modules/vite/bin/vite.js --host 0.0.0.0 --port 5174"]
